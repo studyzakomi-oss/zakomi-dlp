@@ -77,6 +77,7 @@ Type **`zd`** for the menu, or see **[docs/USAGE.md](docs/USAGE.md)** for every 
 | `zd <name> update` / `zd update` | queue only new videos of one / all saved playlists & channels |
 | `zd status` / `zd log` / `zd stop` | queue & progress / follow the log / stop the worker |
 | `zd retry` / `zd cancel <n>` | re-queue failed jobs / remove a queued job |
+| `zd follow <links or file>` | follow channels from their newest video on |
 
 Settings: `/etc/zd.conf`, `~/.config/zd/zd.conf` or `$ZD_MEDIA_ROOT`. Default folder: `~/Media`.
 

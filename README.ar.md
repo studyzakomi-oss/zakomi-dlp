@@ -72,6 +72,7 @@ zd init
 | `zd <اسم> update` / `zd update` | الجديد فقط من قائمة/قناة محفوظة أو من الكل |
 | `zd status` / `zd log` / `zd stop` | الحالة والتقدّم / السجل / إيقاف العامل |
 | `zd retry` / `zd cancel <n>` | إعادة الفاشل / حذف مهمة من الطابور |
+| `zd follow <روابط أو ملف>` | متابعة قنوات ابتداءً من أحدث فيديو |
 
 ## إذا طلب الموقع تسجيل الدخول أو «confirm you're not a bot»
 صدّر ملف cookies من المتصفح بصيغة Netscape (إضافة «Get cookies.txt LOCALLY»، ويُفضَّل حساب ثانوي)

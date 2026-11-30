@@ -75,7 +75,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define ZD_VERSION "2.5"
+#define ZD_VERSION "2.6"
 #define QUEUE_DIR  "queue"          /* MEDIA_ROOT/.zd/queue/<time>-<pid>-<n>.job */
 #define WORKER_UNIT "zd-worker.service"
 #define FOLLOW_FIRST_DAYS 7         /* "from now on": first run takes the last 7 days  */
@@ -1834,6 +1834,84 @@ static int download_flow(const job_t *first, int have_kind, int have_mode, int h
     return queued == ok ? 0 : 1;
 }
 
+/* zd follow [-e|-E] [-q N] <channel link | text file with links>...
+   Follow YouTube channels "from now on": the starting point is the upload date of each channel's
+   NEWEST video, so the first run downloads only that video and every later update only newer ones. */
+static int follow_one(const char *raw, int edu, int quality) {
+    char url[4096], base[4096], tab[4200], out[1024], err[1024], cookies[PATH_MAX];
+    if (!extract_url(raw, url, sizeof url)) return 0;            /* blank line / comment */
+    if (!url_is_channel(url)) { warn("not a YouTube channel link, skipped: %s", url); return 1; }
+    channel_base(url, base, sizeof base);
+    snprintf(tab, sizeof tab, "%s/videos", base);
+    char *av[20];
+    int n = 0;
+    av[n++] = "yt-dlp"; av[n++] = "--playlist-items"; av[n++] = "1"; av[n++] = "--no-warnings";
+    av[n++] = "--print"; av[n++] = "%(upload_date)s\t%(channel,uploader)s";
+    const char *home = getenv("HOME");
+    if (home && (size_t)snprintf(cookies, sizeof cookies, "%s/.config/zd/cookies.txt", home) < sizeof cookies && exists(cookies)) {
+        av[n++] = "--cookies"; av[n++] = cookies;
+    }
+    if (!in_path("deno") && in_path("node")) { av[n++] = "--js-runtimes"; av[n++] = "node"; }
+    av[n++] = "--"; av[n++] = tab; av[n] = NULL;
+    printf("  %s%s%s ... ", C("1"), base, C("0"));
+    fflush(stdout);
+    int rc = run_capture(av, out, sizeof out, err, sizeof err);
+    char *t = strchr(out, '\t');
+    if (!t || t - out != 8 || !isdigit((unsigned char)out[0])) {
+        printf("%sfailed%s\n", C("1;31"), C("0"));
+        warn("%s", *err ? err : rc ? "yt-dlp error" : "could not read the newest video");
+        return 1;
+    }
+    *t = 0;
+    job_t j;
+    job_init(&j);
+    cpy(j.url, sizeof j.url, base);
+    j.kind = K_MP4; j.quality = quality; j.edu = edu; j.cat = CAT_YOUTUBE; j.playlist = 1;
+    j.follow = 1;
+    cpy(j.since, sizeof j.since, out);                            /* newest video's date */
+    const char *at = strstr(base, "/@");
+    name_or(j.name, sizeof j.name, t + 1, at ? at + 2 : NULL, "channel");
+    cpy(j.lib, sizeof j.lib, j.name);
+    sanitize(j.lib);
+    job_t old;
+    if (lib_read(j.lib, &old) == 0) {
+        char ob[4096];
+        channel_base(old.url, ob, sizeof ob);
+        if (!strcmp(ob, base)) { printf("%salready saved as \"%s\"%s\n", C("2"), j.lib, C("0")); return 0; }
+        size_t L = strlen(j.lib);
+        snprintf(j.lib + (L > 240 ? 240 : L), 16, " (2)");
+    }
+    if (lib_write(&j) || enqueue(&j)) { printf("%sfailed%s\n", C("1;31"), C("0")); return 1; }
+    printf("%s%s%s  (newest video %.4s-%.2s-%.2s)\n", C("1;32"), j.name, C("0"), j.since, j.since + 4, j.since + 6);
+    return 0;
+}
+
+static int follow_cmd(int argc, char **argv) {
+    int edu = 1, quality = 0, bad = 0, any = 0, queued_before = 0;
+    static char names[MAX_JOBS][NAME_MAX + 1];
+    queued_before = list_jobs(0, names, MAX_JOBS);
+    for (int i = 0; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "-e") || !strcmp(a, "-f")) { edu = 1; continue; }
+        if (!strcmp(a, "-E")) { edu = 0; continue; }
+        if (!strcmp(a, "-q") && i + 1 < argc) { quality = atoi(argv[++i]); continue; }
+        any = 1;
+        if (looks_like_url(a)) { bad += follow_one(a, edu, quality); continue; }
+        FILE *f = fopen(a, "r");
+        if (!f) { warn("not a link or a readable file: %s", a); bad++; continue; }
+        char line[4400];
+        while (fgets(line, sizeof line, f)) bad += follow_one(line, edu, quality);
+        fclose(f);
+    }
+    if (!any) die("usage: zd follow [-e|-E] [-q 1080|720|480] <channel link | file with links>...");
+    if (list_jobs(0, names, MAX_JOBS) > queued_before) {
+        say("First run downloads only the newest video of each channel; later \"zd update\" gets only newer ones.");
+        start_worker();
+    }
+    if (bad) warn("%d link(s) failed - run the same command again for them (already saved channels are skipped)", bad);
+    return bad ? 1 : 0;
+}
+
 static int selfupdate(void) {
     char *a[] = {"yt-dlp", "-U", NULL};
     int rc = run(a);
@@ -1852,6 +1930,7 @@ static void usage(void) {
         "  zd log                  follow the worker log (Ctrl-C stops watching only)\n"
         "  zd retry | cancel <n>   re-queue failed jobs | remove queued job n (f<n> = failed job n)\n"
         "  zd stop                 stop the background worker (the current job resumes later)\n"
+        "  zd follow <links|file>  follow YouTube channels from their newest video on\n"
         "  zd list | config | init | selfupdate | md <folder> | worker\n\n"
         "  options: -v mp4  -a mp3  -t text   -q 1080|720|480\n"
         "           -e educational (+ .md)  -E entertainment (no .md)  -r raw (media only)\n"
@@ -1978,6 +2057,7 @@ int main(int argc, char **argv) {
     if (!in_path("yt-dlp")) die("yt-dlp is not installed (see README).");
     if (!in_path("ffmpeg")) warn("ffmpeg not found: merging, MP3, thumbnails and subtitles will fail.");
     if (argc >= 2 && !strcmp(argv[1], "selfupdate")) return selfupdate() ? 1 : 0;
+    if (argc >= 2 && !strcmp(argv[1], "follow")) return follow_cmd(argc - 2, argv + 2);
     if (argc == 2 && !strcmp(argv[1], "worker")) return worker();
 
     if (argc == 1) return menu();

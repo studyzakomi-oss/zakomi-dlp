@@ -33,6 +33,7 @@ In every question: **Enter** = the default shown, a **number** picks an option, 
 | `zd retry` | put failed jobs back in the queue and start the worker |
 | `zd cancel <n>` | remove queued job number *n* (numbers from `zd status`) |
 | `zd cancel f<n>` | delete failed job number *n* |
+| `zd follow <links or file>` | follow YouTube channels **from their newest video on**: the first run downloads only the newest video of each channel, later `zd update` only newer ones (`-e`/`-E`, `-q` allowed; a file = one link per line) |
 | `zd list` | saved playlists/channels (with "from <date>" for followed channels) |
 | `zd config` | media root, settings file in use, category folders |
 | `zd init` | create the category folders |
@@ -63,6 +64,8 @@ zd "https://www.youtube.com/playlist?list=..." -e -c shows -n "Linux Course"
 zd "https://youtu.be/VIDEO" -a -c music -n "Artist"     # MP3
 zd "https://youtu.be/VIDEO" -t                       # transcript only
 zd linux update                                      # new videos of the saved "Linux ..." playlist
+zd follow channels.txt                               # follow every channel in the file (newest video first)
+zd follow -E -q 720 https://youtube.com/@channel     # one channel, entertainment, 720p
 ```
 
 ## Questions you will see
