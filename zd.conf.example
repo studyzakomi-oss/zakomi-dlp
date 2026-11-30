@@ -1,0 +1,12 @@
+# zd settings. Copy to /etc/zd.conf (all users) or ~/.config/zd/zd.conf (one user).
+# MEDIA_ROOT = the disk/folder where everything is downloaded (default: ~/Media).
+MEDIA_ROOT=/srv/media
+
+# Sub-folders (one Jellyfin library each). Change names only if you want.
+DIR_MOVIES=Movies
+DIR_SHOWS=Shows
+DIR_YOUTUBE=YouTube
+DIR_TIKTOK=TikTok
+DIR_VIDEOS=Videos
+DIR_MUSIC=Music
+DIR_TEXT=Text

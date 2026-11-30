@@ -1,0 +1,15 @@
+name: build
+on: [push, pull_request]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (must be warning-free)
+        run: cc -O2 -Wall -Wextra -Wpedantic -std=c11 -Werror -o zd zd.c
+      - name: Smoke test
+        run: |
+          ./zd --version
+          ./zd help >/dev/null
+          ZD_MEDIA_ROOT="$RUNNER_TEMP/media" ./zd init
+          ZD_MEDIA_ROOT="$RUNNER_TEMP/media" ./zd status

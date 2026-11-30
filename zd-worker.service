@@ -1,0 +1,17 @@
+# zd background download worker (systemd USER unit - no root needed)
+# Install:  install -Dm644 zd-worker.service ~/.config/systemd/user/zd-worker.service
+#           systemctl --user daemon-reload && systemctl --user enable zd-worker.service
+# It only runs jobs you queued with zd (no schedule, no timer). It exits when the queue is empty.
+[Unit]
+Description=zd download worker (runs MEDIA_ROOT/.zd/queue jobs one by one)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/zd worker
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,7 @@
+# build output
+/zd
+*.o
+# local backups / diffs / private server notes (not part of the project)
+*.v[0-9]*
+*.diff
+CLAUDE.md
