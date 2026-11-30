@@ -9,6 +9,8 @@ the way [Jellyfin](https://jellyfin.org) expects: a folder per movie / show / ch
 
 Runs on **Linux**, **Android** (Termux) and **Windows** (WSL).
 
+<p align="center"><img src="docs/menu.svg" alt="zakomi-dlp menu" width="560"></p>
+
 > zakomi-dlp is **not** a downloader by itself and is **not affiliated with yt-dlp**, YouTube or Jellyfin.
 > All downloading, site support and media processing are done by yt-dlp and FFmpeg.
 > See [Credits](#credits) and [Legal](#legal).
