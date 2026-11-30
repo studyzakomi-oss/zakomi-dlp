@@ -26,7 +26,7 @@ Runs on **Linux**, **Android** (Termux) and **Windows** (WSL).
 - **Saved playlists / channels** — `zd update` fetches only new videos (yt-dlp download archive).
 - **Follow a channel "from now on"** — only new uploads; stops at the first older video instead of
   scanning the whole channel.
-- **H.264 first** (≤1080p) so files play directly on TVs/phones and old GPUs can transcode them.
+- **H.264 first, never above 1080p60**, so files play directly on TVs/phones and old GPUs can transcode them.
 - One C file, no libraries besides the C library.
 
 ## Install
@@ -75,7 +75,8 @@ Type **`zd`** for the menu, or see **[docs/USAGE.md](docs/USAGE.md)** for every 
 | `zd` | interactive menu |
 | `zd <url> [options]` | same questions for one link |
 | `zd <name> update` / `zd update` | queue only new videos of one / all saved playlists & channels |
-| `zd status` / `zd log` / `zd stop` | queue & progress / follow the log / stop the worker |
+| `zd status` / `zd log` / `zd stop` / `zd start` | queue & progress / follow the log (q to close) / stop / start the worker |
+| `zd kill` | close log windows and stop the download now |
 | `zd retry` / `zd cancel <n>` | re-queue failed jobs / remove a queued job |
 | `zd follow <links or file>` | follow channels from their newest video on |
 

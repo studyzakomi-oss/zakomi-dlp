@@ -64,6 +64,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <netdb.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -75,12 +76,14 @@
 #include <time.h>
 #include <unistd.h>
 
-#define ZD_VERSION "2.7"
+#define ZD_VERSION "2.8"
 #define QUEUE_DIR  "queue"          /* MEDIA_ROOT/.zd/queue/<time>-<pid>-<n>.job */
 #define WORKER_UNIT "zd-worker.service"
 #define FOLLOW_FIRST_DAYS 7         /* "from now on": first run takes the last 7 days  */
 #define FOLLOW_OVERLAP_DAYS 2       /* later runs re-check 2 days (archive skips dups) */
 #define MAX_LINKS 20
+#define MAX_HEIGHT 1080             /* video limit: 1080p ... */
+#define MAX_FPS 60                  /* ... at most 60 fps */
 #define MAX_TRIES 3                 /* a failing job is retried later this many times, then failed/ */
 #define BOT_PAUSE_MIN 30            /* after a YouTube bot check, wait before the next job */
 #define STATE_DIR  ".zd"            /* inside MEDIA_ROOT; Jellyfin ignores dot-folders */
@@ -858,7 +861,7 @@ static void channel_base(const char *u, char *out, size_t sz) {
 /* Run the download. Returns yt-dlp exit code. */
 static int download(const job_t *j) {
     char base[PATH_MAX], otmpl[PATH_MAX + 16], thumb[PATH_MAX + 32];
-    char archive[PATH_MAX], fmt[256], dirbuf[PATH_MAX], album[700], track[64];
+    char archive[PATH_MAX], fmt[640], dirbuf[PATH_MAX], album[700], track[64];
     char tabs[3][4200], brk[48];
     char listfile[PATH_MAX];
     tmp_path(listfile, sizeof listfile, "zd-files-XXXXXX");
@@ -900,11 +903,14 @@ static int download(const job_t *j) {
     } else {
         /* H.264 (avc1) first: plays directly on every client and even old Intel GPUs (VA-API) can
            decode/encode it. AV1/VP9 (what YouTube gives by default) made Jellyfin stutter. */
-        int qh = j->quality ? j->quality : 1080;
+        /* Hard limit: never above MAX_HEIGHT / MAX_FPS (1080p60 - what most TVs/boxes can output),
+           also in the fallbacks; the very last resort is the smallest format, never a bigger one. */
+        int qh = j->quality > 0 && j->quality < MAX_HEIGHT ? j->quality : MAX_HEIGHT;
         snprintf(fmt, sizeof fmt,
-                 "bv*[vcodec^=avc1][height<=%d]+ba[ext=m4a]/b[vcodec^=avc1][height<=%d]/"
-                 "bv*[height<=%d][ext=mp4]+ba[ext=m4a]/bv*[height<=%d]+ba/b[height<=%d]/b",
-                 qh, qh, qh, qh, qh);
+                 "bv*[vcodec^=avc1][height<=%d][fps<=?%d]+ba[ext=m4a]/b[vcodec^=avc1][height<=%d][fps<=?%d]/"
+                 "bv*[height<=%d][fps<=?%d][ext=mp4]+ba[ext=m4a]/bv*[height<=%d][fps<=?%d]+ba/"
+                 "b[height<=%d][fps<=?%d]/wv*+ba/w",
+                 qh, MAX_FPS, qh, MAX_FPS, qh, MAX_FPS, qh, MAX_FPS, qh, MAX_FPS);
         A("-f"); A(fmt); A("--merge-output-format"); A("mp4");
     }
 
@@ -1460,16 +1466,74 @@ static int cancel_job(const char *arg) {
     return 0;
 }
 
+/* run a log viewer; on a terminal, "q" + Enter (or Ctrl-C) closes it */
+static int view_log(char *const argv[]) {
+    if (!isatty(0)) return run(argv);
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) { signal(SIGINT, SIG_DFL); execvp(argv[0], argv); _exit(127); }
+    void (*old)(int) = signal(SIGINT, SIG_IGN);
+    int st = 0;
+    for (;;) {
+        if (waitpid(pid, &st, WNOHANG) == pid) break;
+        struct pollfd pf = {0, POLLIN, 0};
+        if (poll(&pf, 1, 500) > 0) {
+            char b[64];
+            if (!fgets(b, sizeof b, stdin) || b[0] == 'q' || b[0] == 'Q') {
+                kill(pid, SIGTERM);
+                while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+                break;
+            }
+        }
+    }
+    signal(SIGINT, old);
+    return 0;
+}
+
 static int follow_log(void) {
-    printf("%s(Ctrl-C to stop watching - the download keeps going)%s\n", C("2"), C("0"));
+    printf("%s(type q + Enter, or Ctrl-C, to stop watching - the download keeps going)%s\n", C("2"), C("0"));
     if (use_systemd()) {
         char *argv[] = {"journalctl", "--user", "-u", WORKER_UNIT, "-f", "-n", "30", NULL};
-        return run(argv);
+        return view_log(argv);
     }
     char lp[PATH_MAX];
     queue_path(lp, sizeof lp, "worker.log");
     char *argv[] = {"tail", "-n", "30", "-F", lp, NULL};
-    return run(argv);
+    return view_log(argv);
+}
+
+/* close every "zd log" viewer of this user (journalctl -f / tail -F on the worker log) */
+static int close_log_viewers(void) {
+    DIR *d = opendir("/proc");
+    if (!d) return 0;
+    int n = 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (!isdigit((unsigned char)e->d_name[0])) continue;
+        char p[300], cmd[4096];
+        struct stat st;
+        snprintf(p, sizeof p, "/proc/%s", e->d_name);
+        if (stat(p, &st) || st.st_uid != getuid()) continue;
+        snprintf(p, sizeof p, "/proc/%s/cmdline", e->d_name);
+        int fd = open(p, O_RDONLY);
+        if (fd < 0) continue;
+        ssize_t r = read(fd, cmd, sizeof cmd - 1);
+        close(fd);
+        if (r <= 0) continue;
+        int has_f = 0;
+        for (ssize_t i = 0; i < r; i++) if (!cmd[i]) cmd[i] = ' ';
+        cmd[r] = 0;
+        has_f = strstr(cmd, " -f ") || strstr(cmd, " -F ");
+        const char *prog = strrchr(cmd, '/');
+        int jc = !strncmp(cmd, "journalctl ", 11) || (prog && !strncmp(prog, "/journalctl ", 12));
+        int tl = !strncmp(cmd, "tail ", 5) || (prog && !strncmp(prog, "/tail ", 6));
+        if (has_f && ((jc && strstr(cmd, WORKER_UNIT)) || (tl && strstr(cmd, "/.zd/queue/worker.log")))) {
+            if (kill((pid_t)atol(e->d_name), SIGTERM) == 0) n++;
+        }
+    }
+    closedir(d);
+    return n;
 }
 
 /* zd stop: stop the worker; the current job stays queued and resumes next time */
@@ -1943,6 +2007,15 @@ static void menu_add_channel(void) {
     if (bad) warn("%d link(s) failed - try them again later", bad);
 }
 
+/* zd kill: close log windows and stop the download now (the job stays queued; zd start resumes) */
+static int kill_all(void) {
+    int n = close_log_viewers();
+    if (n) good("closed %d log window(s)", n);
+    int rc = stop_worker();
+    say("resume later with: %szd start%s", C("1"), C("0"));
+    return rc;
+}
+
 static int selfupdate(void) {
     char *a[] = {"yt-dlp", "-U", NULL};
     int rc = run(a);
@@ -1960,7 +2033,8 @@ static void usage(void) {
         "  zd status               background downloads: current job, queue, failed\n"
         "  zd log                  follow the worker log (Ctrl-C stops watching only)\n"
         "  zd retry | cancel <n>   re-queue failed jobs | remove queued job n (f<n> = failed job n)\n"
-        "  zd stop                 stop the background worker (the current job resumes later)\n"
+        "  zd stop | start         stop the background worker (the current job resumes later) | start it again\n"
+        "  zd kill                 close all zd log windows and stop the download now\n"
         "  zd follow <links|file>  follow YouTube channels from their newest video on\n"
         "  zd list | config | init | selfupdate | md <folder> | worker\n\n"
         "  options: -v mp4  -a mp3  -t text   -q 1080|720|480\n"
@@ -2076,6 +2150,14 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "log")) return follow_log() ? 1 : 0;
     if (argc == 2 && !strcmp(argv[1], "retry")) return retry_failed();
     if (argc == 2 && !strcmp(argv[1], "stop")) return stop_worker();
+    if (argc == 2 && !strcmp(argv[1], "kill")) return kill_all();
+    if (argc == 2 && !strcmp(argv[1], "start")) {
+        static char names[MAX_JOBS][NAME_MAX + 1];
+        if (!list_jobs(0, names, MAX_JOBS)) { say("the queue is empty - nothing to start"); return 0; }
+        if (worker_active()) { say("the worker is already running"); return 0; }
+        start_worker();
+        return 0;
+    }
     if (argc >= 2 && !strcmp(argv[1], "cancel")) {
         if (argc != 3) die("usage: zd cancel <n>   (numbers from: zd status)");
         return cancel_job(argv[2]);

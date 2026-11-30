@@ -29,8 +29,10 @@ In every question: **Enter** = the default shown, a **number** picks an option, 
 | `zd <name> update` | queue only **new** videos of a saved playlist/channel (part of the name is enough) |
 | `zd update` | queue an update of **all** saved playlists/channels |
 | `zd status` | worker state, current job + progress line, queued jobs, failed jobs |
-| `zd log` | follow the worker log |
+| `zd log` | follow the worker log — type **q** + Enter (or Ctrl-C) to close it; the download continues |
 | `zd stop` | stop the worker; the current job stays queued and resumes later |
+| `zd start` | start the worker again (continues the queue) |
+| `zd kill` | close every open `zd log` window **and** stop the download now (job kept; `zd start` resumes) |
 | `zd retry` | put failed jobs back in the queue and start the worker |
 | `zd cancel <n>` | remove queued job number *n* (numbers from `zd status`) |
 | `zd cancel f<n>` | delete failed job number *n* |
@@ -49,7 +51,7 @@ In every question: **Enter** = the default shown, a **number** picks an option, 
 | `-v` | video (MP4) |
 | `-a` | audio (MP3) |
 | `-t` | text only — transcript `.md`, no media |
-| `-q 1080` / `-q 720` / `-q 480` | maximum video height (default: best H.264, up to 1080p) |
+| `-q 1080` / `-q 720` / `-q 480` | maximum video height (default: best H.264). zd **never downloads above 1080p or 60 fps** |
 | `-e` | **educational**: video + thumbnail + `.nfo` + EN/AR subtitles + transcript `.md` (`-f` = same) |
 | `-E` | **entertainment**: like `-e` but no `.md` |
 | `-r` | raw: the media file only |
