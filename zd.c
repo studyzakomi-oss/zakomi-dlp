@@ -75,7 +75,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define ZD_VERSION "2.6"
+#define ZD_VERSION "2.7"
 #define QUEUE_DIR  "queue"          /* MEDIA_ROOT/.zd/queue/<time>-<pid>-<n>.job */
 #define WORKER_UNIT "zd-worker.service"
 #define FOLLOW_FIRST_DAYS 7         /* "from now on": first run takes the last 7 days  */
@@ -1912,6 +1912,37 @@ static int follow_cmd(int argc, char **argv) {
     return bad ? 1 : 0;
 }
 
+/* menu: paste channel links, follow them from their newest video on */
+static void menu_add_channel(void) {
+    static char links[MAX_LINKS][4096];
+    int n = 0;
+    printf("\n%sAdd YouTube channels%s - they are followed from their NEWEST video on\n", C("1"), C("0"));
+    printf("%s(paste one link per line, Enter on an empty line to finish)%s\n", C("2"), C("0"));
+    while (n < MAX_LINKS) {
+        char buf[4096];
+        read_line(color ? "\033[1;35mchannel link> \033[0m" : "channel link> ", buf, sizeof buf);
+        if (!*buf) break;
+        if (!extract_url(buf, links[n], sizeof links[n]) || !url_is_channel(links[n])) {
+            warn("that is not a YouTube channel link (example: https://youtube.com/@name)");
+            continue;
+        }
+        n++;
+    }
+    if (!n) return;
+    const char *o[] = {"Educational:   video + thumbnail + .nfo + EN/AR subtitles + transcript .md",
+                       "Entertainment: video + thumbnail + .nfo + EN/AR subtitles (no .md)"};
+    int edu = ask("Are these channels educational or entertainment?", o, 2, 1) == 1;
+    static char names[MAX_JOBS][NAME_MAX + 1];
+    int before = list_jobs(0, names, MAX_JOBS), bad = 0;
+    say("Reading the newest video of each channel...");
+    for (int i = 0; i < n; i++) bad += follow_one(links[i], edu, 0);
+    if (list_jobs(0, names, MAX_JOBS) > before) {
+        say("First run downloads only the newest video of each channel; later \"Update\" gets only newer ones.");
+        start_worker();
+    }
+    if (bad) warn("%d link(s) failed - try them again later", bad);
+}
+
 static int selfupdate(void) {
     char *a[] = {"yt-dlp", "-U", NULL};
     int rc = run(a);
@@ -1997,6 +2028,7 @@ static int menu(void) {
         printf("  %s6%s) Follow the download log\n", C("1;36"), C("0"));
         printf("  %s7%s) Retry failed downloads\n", C("1;36"), C("0"));
         printf("  %s8%s) Cancel a queued download\n", C("1;36"), C("0"));
+        printf("  %s9%s) Add a channel (from its newest video)\n", C("1;36"), C("0"));
         printf("  %sq%s) Quit\n", C("1;36"), C("0"));
         char in[4096];
         read_line(color ? "\033[1;35m> \033[0m" : "> ", in, sizeof in);
@@ -2019,7 +2051,8 @@ static int menu(void) {
         else if (!strcmp(in, "6")) follow_log();
         else if (!strcmp(in, "7")) retry_failed();
         else if (!strcmp(in, "8")) menu_cancel();
-        else { warn("type a number from 1 to 8, or q"); continue; }
+        else if (!strcmp(in, "9")) menu_add_channel();
+        else { warn("type a number from 1 to 9, or q"); continue; }
         if (!yesno("Back to the menu?", 1)) return 0;
     }
 }

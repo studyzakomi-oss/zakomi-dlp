@@ -15,6 +15,7 @@ The command is **`zd`** (also installed as `zakomi-dlp`).
 | `6` | Follow the download log (`Ctrl-C` stops watching, the download continues) |
 | `7` | Retry failed downloads |
 | `8` | Cancel a queued download |
+| `9` | Add a channel — paste channel links; followed from their newest video on (same as `zd follow`) |
 | `q` | Quit |
 | *(paste a link)* | starts a download directly from the menu |
 
