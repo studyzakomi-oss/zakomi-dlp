@@ -27,6 +27,7 @@
  *
  * Options: -v mp4 | -a mp3 | -t text only     -q 1080|720|480 (mp4 quality)
  *          -e educational | -E entertainment  -r raw (media file only)   (-f = -e)
+ *          -x en,ar,thumb,nfo,desc,md          choose the extra files yourself
  *          -c movies|shows|youtube|tiktok|videos|music|text
  *          -n "name"                           -y  accept every default (no questions)
  *
@@ -71,12 +72,14 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
-#define ZD_VERSION "2.8"
+#define ZD_VERSION "2.9"
 #define QUEUE_DIR  "queue"          /* MEDIA_ROOT/.zd/queue/<time>-<pid>-<n>.job */
 #define WORKER_UNIT "zd-worker.service"
 #define FOLLOW_FIRST_DAYS 7         /* "from now on": first run takes the last 7 days  */
@@ -87,9 +90,23 @@
 #define MAX_TRIES 3                 /* a failing job is retried later this many times, then failed/ */
 #define BOT_PAUSE_MIN 30            /* after a YouTube bot check, wait before the next job */
 #define STATE_DIR  ".zd"            /* inside MEDIA_ROOT; Jellyfin ignores dot-folders */
-#define SUB_LANGS  "en.*,ar.*,-live_chat"
+#define WORKER_NICE 19              /* worker + yt-dlp + ffmpeg: lowest CPU priority (Jellyfin first) */
 
 typedef enum { K_MP4 = 1, K_MP3, K_TEXT } kind_t;
+
+/* extra files written next to the media file (2.9: chosen per download, saved in the job / library) */
+enum { X_SUB_EN = 1, X_SUB_AR = 2, X_THUMB = 4, X_NFO = 8, X_DESC = 16, X_MD = 32, X_ALL = 63 };
+#define X_ENT (X_SUB_EN | X_SUB_AR | X_THUMB | X_NFO)   /* entertainment (suggested) */
+#define X_EDU (X_ENT | X_MD)                            /* educational (suggested)   */
+static const struct { int bit; const char *key, *label; } XTRA[] = {
+    {X_SUB_EN, "en",    "English subtitles (.en.srt)"},
+    {X_SUB_AR, "ar",    "Arabic subtitles (.ar.srt)"},
+    {X_THUMB,  "thumb", "Thumbnail / poster image (.jpg)"},
+    {X_NFO,    "nfo",   "Jellyfin info file (.nfo: title, date, description)"},
+    {X_DESC,   "desc",  "Description as its own file (.description)"},
+    {X_MD,     "md",    "Transcript (.md, made from the subtitles)"},
+};
+#define NXTRA ((int)(sizeof XTRA / sizeof *XTRA))
 typedef enum { CAT_MOVIES, CAT_SHOWS, CAT_YOUTUBE, CAT_TIKTOK, CAT_VIDEOS, CAT_MUSIC, CAT_TEXT, CAT_CUSTOM, CAT_COUNT } cat_t;
 
 static const char *CAT_KEY[CAT_COUNT]   = {"movies", "shows", "youtube", "tiktok", "videos", "music", "text", "custom"};
@@ -121,12 +138,45 @@ typedef struct {
     char since[16];         /* follow: YYYYMMDD, download videos uploaded on/after it */
     int inc_shorts, inc_live; /* follow: also the /shorts and /streams tabs */
     int tries;              /* queue job: failed attempts */
+    int extras;             /* X_* bits; -1 = not set (old files: from edu/raw) */
+    long long size;         /* queue job: estimated bytes (0 = unknown) - the worker takes the smallest first */
 } job_t;
 
 static void job_init(job_t *j) {
     memset(j, 0, sizeof *j);
     j->season = 1;
     j->edu = 1;             /* default (and old .conf files): educational */
+    j->extras = -1;
+}
+
+/* the extra files of a job: the saved choice, or (old files / CLI flags) from edu/raw */
+static int job_extras(const job_t *j) {
+    if (j->kind == K_TEXT) return X_SUB_EN | X_SUB_AR | X_MD;
+    if (j->extras >= 0) return j->extras & X_ALL;
+    return j->raw ? 0 : j->edu ? X_EDU : X_ENT;
+}
+
+/* "en,ar,thumb" <-> bits */
+static int extras_parse(const char *s) {
+    int x = 0;
+    char buf[128];
+    snprintf(buf, sizeof buf, "%s", s);
+    for (char *t = strtok(buf, ", "); t; t = strtok(NULL, ", "))
+        for (int i = 0; i < NXTRA; i++) if (!strcasecmp(t, XTRA[i].key)) x |= XTRA[i].bit;
+    return x;
+}
+static void extras_str(int x, char *out, size_t sz) {
+    out[0] = 0;
+    for (int i = 0; i < NXTRA; i++)
+        if (x & XTRA[i].bit) { size_t l = strlen(out); snprintf(out + l, sz - l, "%s%s", l ? "," : "", XTRA[i].key); }
+}
+
+/* set extras and keep the old content=/mode= keys meaningful for older zd versions */
+static void set_extras(job_t *j, int x) {
+    if ((x & X_MD) && !(x & (X_SUB_EN | X_SUB_AR))) x |= X_SUB_EN | X_SUB_AR;   /* .md is made from subtitles */
+    j->extras = x;
+    j->edu = (x & X_MD) != 0;
+    j->raw = x == 0;
 }
 
 /* ---------- output ---------- */
@@ -442,6 +492,7 @@ static void job_fields(FILE *f, const job_t *j) {
             j->url, j->kind == K_MP3 ? "mp3" : j->kind == K_TEXT ? "text" : "mp4", j->quality,
             j->raw ? "raw" : "full", j->edu ? "educational" : "entertainment", CAT_KEY[j->cat], j->name, j->year,
             j->season, j->custom);
+    if (j->extras >= 0) { char x[96]; extras_str(j->extras & X_ALL, x, sizeof x); fprintf(f, "extras=%s\n", *x ? x : "none"); }
     if (j->follow) fprintf(f, "follow=1\nsince=%s\nshorts=%d\nlive=%d\n", j->since, j->inc_shorts, j->inc_live);
 }
 
@@ -488,11 +539,13 @@ static int job_read_file(const char *p, job_t *j) {
         else if (!strcmp(k, "since")) cpy(j->since, sizeof j->since, v);
         else if (!strcmp(k, "shorts")) j->inc_shorts = atoi(v) == 1;
         else if (!strcmp(k, "live")) j->inc_live = atoi(v) == 1;
+        else if (!strcmp(k, "extras")) j->extras = extras_parse(v);   /* "none" -> 0 */
         /* queue job files only */
         else if (!strcmp(k, "playlist")) j->playlist = atoi(v) == 1;
         else if (!strcmp(k, "episode")) j->episode = atoi(v);
         else if (!strcmp(k, "lib")) cpy(j->lib, sizeof j->lib, v);
         else if (!strcmp(k, "tries")) j->tries = atoi(v);
+        else if (!strcmp(k, "size")) j->size = atoll(v) > 0 ? atoll(v) : 0;
     }
     fclose(f);
     if (j->follow && strlen(j->since) != 8) j->follow = 0;   /* broken date: behave like a normal channel */
@@ -858,12 +911,27 @@ static void channel_base(const char *u, char *out, size_t sz) {
     }
 }
 
+/* yt-dlp -f for MP4.
+   H.264 (avc1) first: plays directly on every client and even old Intel GPUs (VA-API) can
+   decode/encode it. AV1/VP9 (what YouTube gives by default) made Jellyfin stutter.
+   Hard limit: never above MAX_HEIGHT / MAX_FPS (1080p60 - what most TVs/boxes can output),
+   also in the fallbacks; the very last resort is the smallest format, never a bigger one. */
+static void video_format(const job_t *j, char *fmt, size_t sz) {
+    int qh = j->quality > 0 && j->quality < MAX_HEIGHT ? j->quality : MAX_HEIGHT;
+    snprintf(fmt, sz,
+             "bv*[vcodec^=avc1][height<=%d][fps<=?%d]+ba[ext=m4a]/b[vcodec^=avc1][height<=%d][fps<=?%d]/"
+             "bv*[height<=%d][fps<=?%d][ext=mp4]+ba[ext=m4a]/bv*[height<=%d][fps<=?%d]+ba/"
+             "b[height<=%d][fps<=?%d]/wv*+ba/w",
+             qh, MAX_FPS, qh, MAX_FPS, qh, MAX_FPS, qh, MAX_FPS, qh, MAX_FPS);
+}
+
 /* Run the download. Returns yt-dlp exit code. */
 static int download(const job_t *j) {
     char base[PATH_MAX], otmpl[PATH_MAX + 16], thumb[PATH_MAX + 32];
     char archive[PATH_MAX], fmt[640], dirbuf[PATH_MAX], album[700], track[64];
-    char tabs[3][4200], brk[48];
+    char tabs[3][4200], brk[48], subl[48];
     char listfile[PATH_MAX];
+    const int x = job_extras(j);
     tmp_path(listfile, sizeof listfile, "zd-files-XXXXXX");
     int lfd = mkstemp(listfile);
     if (lfd >= 0) close(lfd);
@@ -901,30 +969,25 @@ static int download(const job_t *j) {
             A("--parse-metadata"); A(track);
         }
     } else {
-        /* H.264 (avc1) first: plays directly on every client and even old Intel GPUs (VA-API) can
-           decode/encode it. AV1/VP9 (what YouTube gives by default) made Jellyfin stutter. */
-        /* Hard limit: never above MAX_HEIGHT / MAX_FPS (1080p60 - what most TVs/boxes can output),
-           also in the fallbacks; the very last resort is the smallest format, never a bigger one. */
-        int qh = j->quality > 0 && j->quality < MAX_HEIGHT ? j->quality : MAX_HEIGHT;
-        snprintf(fmt, sizeof fmt,
-                 "bv*[vcodec^=avc1][height<=%d][fps<=?%d]+ba[ext=m4a]/b[vcodec^=avc1][height<=%d][fps<=?%d]/"
-                 "bv*[height<=%d][fps<=?%d][ext=mp4]+ba[ext=m4a]/bv*[height<=%d][fps<=?%d]+ba/"
-                 "b[height<=%d][fps<=?%d]/wv*+ba/w",
-                 qh, MAX_FPS, qh, MAX_FPS, qh, MAX_FPS, qh, MAX_FPS, qh, MAX_FPS);
+        video_format(j, fmt, sizeof fmt);
         A("-f"); A(fmt); A("--merge-output-format"); A("mp4");
     }
 
-    if (!j->raw || j->kind == K_TEXT) {
-        if (j->kind != K_TEXT) {
-            if (j->kind == K_MP3) { A("--embed-thumbnail"); A("--convert-thumbnails"); A("jpg"); }
-            else {
-                snprintf(thumb, sizeof thumb, "thumbnail:%s%s.%%(ext)s", base, j->cat == CAT_SHOWS ? "-thumb" : "-poster");
-                A("--write-thumbnail"); A("--convert-thumbnails"); A("jpg"); A("--embed-thumbnail"); A("-o"); A(thumb);
-            }
+    if ((x & X_THUMB) && j->kind != K_TEXT) {
+        if (j->kind == K_MP3) { A("--embed-thumbnail"); A("--convert-thumbnails"); A("jpg"); }
+        else {
+            /* MP4: only the -poster/-thumb.jpg next to the video (what Jellyfin reads). No --embed-thumbnail:
+               it rewrites the whole video file once more - pure disk and CPU work on this small server. */
+            snprintf(thumb, sizeof thumb, "thumbnail:%s%s.%%(ext)s", base, j->cat == CAT_SHOWS ? "-thumb" : "-poster");
+            A("--write-thumbnail"); A("--convert-thumbnails"); A("jpg"); A("-o"); A(thumb);
         }
-        A("--write-subs"); A("--write-auto-subs"); A("--sub-langs"); A(SUB_LANGS);
+    }
+    if (x & (X_SUB_EN | X_SUB_AR)) {
+        snprintf(subl, sizeof subl, "%s%s-live_chat", (x & X_SUB_EN) ? "en.*," : "", (x & X_SUB_AR) ? "ar.*," : "");
+        A("--write-subs"); A("--write-auto-subs"); A("--sub-langs"); A(subl);
         A("--convert-subs"); A("srt"); A("--sleep-subtitles"); A("1");
     }
+    if ((x & X_DESC) && j->kind != K_TEXT) A("--write-description");
     if (lfd >= 0 && j->kind != K_TEXT) { A("--print-to-file"); A(REC_TMPL); A(listfile); }
     if (worker_mode) {
         A("--newline"); A("--progress-delta"); A("5");
@@ -994,15 +1057,15 @@ static int download(const job_t *j) {
             if (!*path) continue;
             files++;
             char *slash = strrchr(path, '/'), *dot = strrchr(path, '.');
-            if (!slash || !dot || dot < slash || j->raw) continue;
+            if (!slash || !dot || dot < slash || !(x & (X_NFO | X_MD))) continue;
             *dot = 0;
-            if (j->kind == K_MP4) {
+            if (j->kind == K_MP4 && (x & X_NFO)) {
                 char nfop[8200];
                 snprintf(nfop, sizeof nfop, "%s.nfo", path);
                 write_nfo(j, nfop, rec);
             }
             *slash = 0;
-            if (j->edu) made += make_transcripts(path, slash + 1);   /* entertainment: no .md */
+            if (x & X_MD) made += make_transcripts(path, slash + 1);   /* only when chosen */
         }
         if (lf) fclose(lf);
     }
@@ -1050,7 +1113,44 @@ static void queue_path(char *out, size_t sz, const char *name) {
 
 static int cmp_str(const void *a, const void *b) { return strcmp((const char *)a, (const char *)b); }
 
-/* sorted *.job names (oldest first) of queue/ or queue/failed/ */
+/* Queue order (2.9) - the order the worker runs and zd status shows:
+   1. the job downloading now (queue/.current) - also resumes a half-done job after a restart
+   2. jobs that never failed, SMALLEST estimated size first (text-only jobs are tiny);
+      jobs of unknown size (playlists, channels, updates) after them, oldest first
+   3. jobs waiting for another try (tries > 0), oldest first - "failed jobs go to the back" (2.4) */
+typedef struct { char name[NAME_MAX + 1]; int cur, retry, unknown; long long size; } qkey_t;
+static int cmp_qkey(const void *a, const void *b) {
+    const qkey_t *x = a, *y = b;
+    if (x->cur != y->cur) return y->cur - x->cur;
+    if (x->retry != y->retry) return x->retry - y->retry;
+    if (x->unknown != y->unknown) return x->unknown - y->unknown;
+    if (x->size != y->size) return x->size < y->size ? -1 : 1;
+    return strcmp(x->name, y->name);
+}
+static void current_job_name(char *out, size_t sz);
+static void order_queue(char names[][NAME_MAX + 1], int n) {
+    if (n < 2) return;
+    qkey_t *k = malloc((size_t)n * sizeof *k);
+    if (!k) return;
+    char cur[NAME_MAX + 1];
+    current_job_name(cur, sizeof cur);
+    for (int i = 0; i < n; i++) {
+        char p[PATH_MAX];
+        job_t j;
+        cpy(k[i].name, sizeof k[i].name, names[i]);
+        queue_path(p, sizeof p, names[i]);
+        k[i].cur = *cur && !strcmp(cur, names[i]);
+        if (job_read_file(p, &j)) { k[i].retry = 1; k[i].unknown = 1; k[i].size = 0; continue; }
+        k[i].retry = j.tries > 0;
+        k[i].size = j.kind == K_TEXT ? 1 : j.size;
+        k[i].unknown = k[i].size <= 0;
+    }
+    qsort(k, (size_t)n, sizeof *k, cmp_qkey);
+    for (int i = 0; i < n; i++) cpy(names[i], NAME_MAX + 1, k[i].name);
+    free(k);
+}
+
+/* *.job names of queue/ (run order, see order_queue) or queue/failed/ (oldest first) */
 #define MAX_JOBS 512
 static int list_jobs(int failed, char names[][NAME_MAX + 1], int max) {
     char d[PATH_MAX];
@@ -1063,7 +1163,19 @@ static int list_jobs(int failed, char names[][NAME_MAX + 1], int max) {
         if (e->d_name[0] != '.' && ends_with(e->d_name, ".job")) cpy(names[n++], NAME_MAX + 1, e->d_name);
     closedir(dd);
     qsort(names, (size_t)n, NAME_MAX + 1, cmp_str);
+    if (!failed) order_queue(names, n);
     return n;
+}
+
+/* name of the job being downloaded (first field of queue/.current), "" if none */
+static void current_job_name(char *out, size_t sz) {
+    char p[PATH_MAX], line[NAME_MAX + 64] = "";
+    out[0] = 0;
+    queue_path(p, sizeof p, ".current");
+    FILE *f = fopen(p, "r");
+    if (!f) return;
+    if (fgets(line, sizeof line, f)) { line[strcspn(line, "\t\n")] = 0; cpy(out, sz, line); }
+    fclose(f);
 }
 
 static void job_file(int failed, const char *name, char *out, size_t sz) {
@@ -1086,6 +1198,7 @@ static int job_write_atomic(const char *dir, const char *name, const job_t *j, c
     fprintf(f, "# zd queue job\n");
     job_fields(f, j);
     fprintf(f, "playlist=%d\nepisode=%d\nlib=%s\ntries=%d\n", j->playlist, j->episode, j->lib, j->tries);
+    if (j->size > 0) fprintf(f, "size=%lld\n", j->size);
     if (error && *error) fprintf(f, "error=%s\n", error);
     int bad = fflush(f) != 0 || fsync(fd) != 0;
     if (fclose(f) || bad || rename(tmp, dst)) { unlink(tmp); return -1; }
@@ -1246,6 +1359,13 @@ static int worker(void) {
         if (pf) { fprintf(pf, "%ld\n", (long)getpid()); fclose(pf); }
     }
     if (!isatty(0)) setpgid(0, 0);       /* detached: own process group, so "zd stop" also stops yt-dlp */
+    /* Be light on the server (2.9): lowest CPU priority and lowest disk priority for the worker; yt-dlp,
+       deno and ffmpeg inherit it. Jellyfin, Pi-hole and the rest always go first. Also set in
+       zd-worker.service; here so it works without systemd too (Termux, WSL). Errors are harmless. */
+    if (getpriority(PRIO_PROCESS, 0) < WORKER_NICE) setpriority(PRIO_PROCESS, 0, WORKER_NICE);
+#ifdef SYS_ioprio_set
+    syscall(SYS_ioprio_set, 1 /* IOPRIO_WHO_PROCESS */, 0, (2 << 13) | 7 /* best-effort, lowest level */);
+#endif
 
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -1370,8 +1490,13 @@ static void print_job_line(int failed, int idx, const char *name) {
     if (f) fclose(f);
     char num[16];
     snprintf(num, sizeof num, "%s%d", failed ? "f" : "", idx);
-    printf("  %s%3s%s) %s%-28s%s %-4s %s%s%s", C("1;36"), num, C("0"), C("1"), j.name, C("0"),
-           j.kind == K_MP3 ? "mp3" : j.kind == K_TEXT ? "text" : "mp4", C("2"), j.url, C("0"));
+    char sz[24];
+    if (j.kind == K_TEXT) cpy(sz, sizeof sz, "tiny");
+    else if (j.size >= 1024LL * 1024 * 1024) snprintf(sz, sizeof sz, "~%.1f GB", (double)j.size / (1024.0 * 1024 * 1024));
+    else if (j.size > 0) snprintf(sz, sizeof sz, "~%lld MB", (j.size + 1024 * 1024 - 1) / (1024 * 1024));
+    else cpy(sz, sizeof sz, "size ?");
+    printf("  %s%3s%s) %s%-28s%s %-4s %-9s %s%s%s", C("1;36"), num, C("0"), C("1"), j.name, C("0"),
+           j.kind == K_MP3 ? "mp3" : j.kind == K_TEXT ? "text" : "mp4", sz, C("2"), j.url, C("0"));
     if (failed || j.tries) printf("  %s(tries %d: %s)%s", failed ? C("1;31") : C("1;33"), j.tries, err, C("0"));
     putchar('\n');
 }
@@ -1406,7 +1531,8 @@ static int show_status(void) {
     }
     if (c) fclose(c);
     int n = list_jobs(0, names, MAX_JOBS);
-    printf("\n%sQueued (%d)%s  - oldest first; the first one is the current job when running\n", C("1"), n, C("0"));
+    printf("\n%sQueued (%d)%s  - run order: current job, then smallest first (size ? = playlist/channel), retries last\n",
+           C("1"), n, C("0"));
     for (int i = 0; i < n; i++) print_job_line(0, i + 1, names[i]);
     int nf = list_jobs(1, names, MAX_JOBS);
     printf("\n%sFailed (%d)%s%s\n", C("1"), nf, C("0"), nf ? "  - zd retry puts them back in the queue, zd cancel f<n> deletes one" : "");
@@ -1454,8 +1580,11 @@ static int cancel_job(const char *arg) {
     }
     int n = list_jobs(0, names, MAX_JOBS), v = atoi(arg);
     if (v < 1 || v > n) { fail("no queued job %s (see: zd status)", arg); return 1; }
-    if (v == 1 && worker_active()) {
-        fail("job 1 is downloading now. Stop it first:  zd stop   then: zd cancel 1   (then zd retry or a new job restarts it)");
+    char cur[NAME_MAX + 1];
+    current_job_name(cur, sizeof cur);
+    if (worker_active() && !strcmp(cur, names[v - 1])) {
+        fail("job %d is downloading now.", v);
+        fail("Stop it first:  zd stop   then: zd status   and: zd cancel <its new number>");
         return 1;
     }
     char p[PATH_MAX];
@@ -1631,12 +1760,12 @@ static int extract_url(const char *in, char *out, size_t sz) {
     return 1;
 }
 
-typedef struct { char ptitle[512]; long pcount; char title[512]; char uploader[256]; char duration[32]; } linkinfo_t;
+typedef struct { char ptitle[512]; long pcount; char title[512]; char uploader[256]; char duration[32]; double secs; } linkinfo_t;
 
 static int probe(const job_t *j, linkinfo_t *li) {
     char *argv[] = {"yt-dlp", "--flat-playlist", "--playlist-items", "1",
                     (char *)(j->playlist ? "--yes-playlist" : "--no-playlist"), "--print",
-                    "%(playlist_title|)s\t%(playlist_count|)s\t%(title|)s\t%(playlist_uploader,channel,uploader|)s\t%(duration_string|)s",
+                    "%(playlist_title|)s\t%(playlist_count|)s\t%(title|)s\t%(playlist_uploader,channel,uploader|)s\t%(duration_string|)s\t%(duration|)s",
                     "--", (char *)j->url, NULL};
     char out[2048], err[1024];
     memset(li, 0, sizeof *li);
@@ -1648,14 +1777,15 @@ static int probe(const job_t *j, linkinfo_t *li) {
         else warn("if the site worked before, update yt-dlp: zd selfupdate");
         return -1;
     }
-    char *f[5] = {0};
+    char *f[6] = {0};
     char *s = out;
-    for (int i = 0; i < 5; i++) { f[i] = s; s = s ? strchr(s, '\t') : NULL; if (s) *s++ = 0; }
+    for (int i = 0; i < 6; i++) { f[i] = s; s = s ? strchr(s, '\t') : NULL; if (s) *s++ = 0; }
     cpy(li->ptitle, sizeof li->ptitle, f[0]);
     li->pcount = f[1] ? atol(f[1]) : 0;
     cpy(li->title, sizeof li->title, f[2]);
     cpy(li->uploader, sizeof li->uploader, f[3]);
     cpy(li->duration, sizeof li->duration, f[4]);
+    li->secs = f[5] && *f[5] != 'N' ? atof(f[5]) : 0;
     if (!strcmp(li->ptitle, "NA")) li->ptitle[0] = 0;
     if (!strcmp(li->uploader, "NA")) li->uploader[0] = 0;
     return 0;
@@ -1695,7 +1825,56 @@ static void pretty(char *out, size_t sz, const char *t) {
     out[o] = 0;
 }
 
-/* questions that can be shared by several links: type, quality, educational/entertainment, folder */
+/* "Which files with the video?" - the two suggested sets, a custom checklist, or the media file only */
+static int ask_extras(const char *title, kind_t kind, int def_x) {
+    if (assume_yes) return def_x;
+    const char *o[] = {"Educational (suggested):   thumbnail + .nfo + EN/AR subtitles + transcript .md",
+                       "Entertainment (suggested): thumbnail + .nfo + EN/AR subtitles",
+                       "Custom - choose the files myself",
+                       "Nothing - only the video / audio file"};
+    int c = ask(title, o, 4, def_x == X_ENT ? 2 : 1);
+    if (c == 1) return X_EDU;
+    if (c == 2) return X_ENT;
+    if (c == 4) return 0;
+    int x = def_x >= 0 ? def_x : X_EDU;
+    for (;;) {
+        printf("\n%sFiles to save with it%s  %s(type numbers to switch on/off, e.g. 1 5 - Enter = done)%s\n",
+               C("1"), C("0"), C("2"), C("0"));
+        for (int i = 0; i < NXTRA; i++) {
+            int na = kind == K_MP3 && (XTRA[i].bit == X_NFO);
+            printf("  %s%d%s) [%s] %s%s%s\n", C("1;36"), i + 1, C("0"), (x & XTRA[i].bit) ? "x" : " ", XTRA[i].label,
+                   na ? "  - video only" : XTRA[i].bit == X_THUMB && kind == K_MP3 ? "  - as the cover inside the mp3" : "",
+                   XTRA[i].bit == X_MD ? "  - needs subtitles" : "");
+        }
+        char buf[128];
+        read_line(color ? "\033[1;35m> \033[0m" : "> ", buf, sizeof buf);
+        if (!*buf) break;
+        int any = 0;
+        for (char *t = strtok(buf, " ,"); t; t = strtok(NULL, " ,")) {
+            int v = atoi(t);
+            if (v >= 1 && v <= NXTRA) { x ^= XTRA[v - 1].bit; any = 1; }
+        }
+        if (!any) printf("Type numbers from 1 to %d (Enter = done)\n", NXTRA);
+    }
+    if ((x & X_MD) && !(x & (X_SUB_EN | X_SUB_AR))) say("the transcript is made from subtitles: EN + AR subtitles added");
+    return x;
+}
+
+/* rough size, so the worker can take the lightest job first: duration x a typical bitrate.
+   No extra request to YouTube (the duration comes from the link check). 0 = unknown (playlists, channels). */
+static long long estimate_size(const job_t *j, const linkinfo_t *li) {
+    if (j->kind == K_TEXT) return 1;
+    if (j->playlist || li->secs <= 0) return 0;
+    double bps;   /* bytes per second */
+    if (j->kind == K_MP3) bps = 256000 / 8.0;
+    else {
+        int q = j->quality > 0 && j->quality < MAX_HEIGHT ? j->quality : MAX_HEIGHT;
+        bps = (q >= 1080 ? 3000000 : q >= 720 ? 1600000 : q >= 480 ? 800000 : 500000) / 8.0 + 128000 / 8.0;
+    }
+    return (long long)(li->secs * bps) + 1;
+}
+
+/* questions that can be shared by several links: type, quality, extra files, folder */
 static void ask_settings(job_t *j, int have_kind, int have_mode, int have_cat, int have_quality) {
     if (!have_kind) {
         const char *o[] = {"Video (MP4)", "Audio (MP3)", "Text only (.md transcript)"};
@@ -1706,13 +1885,9 @@ static void ask_settings(job_t *j, int have_kind, int have_mode, int have_cat, i
         static const int q[] = {0, 1080, 720, 480};
         j->quality = q[ask("Quality", o, 4, 1) - 1];
     }
-    if (j->kind == K_TEXT) { j->raw = 0; j->edu = 1; }
-    else if (!have_mode) {   /* raw (media only) is a CLI option (-r), not in the menu */
-        const char *o[] = {"Educational:   video + thumbnail + .nfo + EN/AR subtitles + transcript .md",
-                           "Entertainment: video + thumbnail + .nfo + EN/AR subtitles (no .md)"};
-        j->edu = ask("Is this video educational or entertainment?", o, 2, 1) == 1;
-        j->raw = 0;
-    }
+    if (j->kind == K_TEXT) { j->raw = 0; j->edu = 1; j->extras = -1; }
+    else if (!have_mode)
+        set_extras(j, ask_extras("Which files do you want with it?", j->kind, X_EDU));
 
     /* folder / category */
     if (j->kind == K_TEXT) j->cat = CAT_TEXT;
@@ -1742,6 +1917,7 @@ static void ask_settings(job_t *j, int have_kind, int have_mode, int have_cat, i
 
 static void copy_settings(job_t *dst, const job_t *src) {
     dst->kind = src->kind; dst->quality = src->quality; dst->raw = src->raw; dst->edu = src->edu;
+    dst->extras = src->extras;
     dst->cat = src->cat;
     cpy(dst->custom, sizeof dst->custom, src->custom);
 }
@@ -1834,10 +2010,17 @@ static void print_summary(const job_t *j, const linkinfo_t *li, int idx, int tot
     if (total > 1) printf("%s%d)%s ", C("1;36"), idx, C("0"));
     printf("  Type:    %s%s%s", C("1;36"), j->kind == K_MP3 ? "MP3" : j->kind == K_TEXT ? "Text (.md)" : "MP4", C("0"));
     if (j->kind == K_MP4) printf("  %s", j->quality ? (j->quality == 1080 ? "1080p" : j->quality == 720 ? "720p" : "480p") : "best");
-    if (j->kind != K_TEXT)
-        printf("   Content: %s%s%s", C("1;36"),
-               j->raw ? "raw (media only)" : j->edu ? "educational (+ .md)" : "entertainment (no .md)", C("0"));
+    if (j->size > 1) {
+        if (j->size >= 1024LL * 1024 * 1024) printf("   Size: %s~%.1f GB%s", C("1;36"), (double)j->size / (1024.0 * 1024 * 1024), C("0"));
+        else printf("   Size: %s~%lld MB%s", C("1;36"), (j->size + 1024 * 1024 - 1) / (1024 * 1024), C("0"));
+    }
     putchar('\n');
+    if (j->kind != K_TEXT) {
+        int x = job_extras(j);
+        char xs[96] = "";
+        extras_str(x, xs, sizeof xs);
+        printf("  Files:   %s%s%s%s%s\n", C("1;36"), j->kind == K_MP3 ? "mp3" : "mp4", *xs ? " + " : " only", xs, C("0"));
+    }
     if (j->follow)
         printf("  Items:   %snew videos from %.4s-%.2s-%.2s on (videos%s%s)%s\n", C("1;36"), j->since, j->since + 4,
                j->since + 6, j->inc_shorts ? " + shorts" : "", j->inc_live ? " + live" : "", C("0"));
@@ -1877,6 +2060,7 @@ static int download_flow(const job_t *first, int have_kind, int have_mode, int h
         if (prep_link(j, &info[i])) { warn("skipping this link"); j->url[0] = 0; continue; }
         if (!same) ask_settings(j, have_kind, have_mode, have_cat, have_quality);
         ask_names(j, &info[i], have_name);
+        j->size = estimate_size(j, &info[i]);
         ok++;
     }
     if (!ok) return 1;
@@ -1901,7 +2085,7 @@ static int download_flow(const job_t *first, int have_kind, int have_mode, int h
 /* zd follow [-e|-E] [-q N] <channel link | text file with links>...
    Follow YouTube channels "from now on": the starting point is the upload date of each channel's
    NEWEST video, so the first run downloads only that video and every later update only newer ones. */
-static int follow_one(const char *raw, int edu, int quality) {
+static int follow_one(const char *raw, int extras, int quality) {
     char url[4096], base[4096], tab[4200], out[1024], err[1024], cookies[PATH_MAX];
     if (!extract_url(raw, url, sizeof url)) return 0;            /* blank line / comment */
     if (!url_is_channel(url)) { warn("not a YouTube channel link, skipped: %s", url); return 1; }
@@ -1930,7 +2114,8 @@ static int follow_one(const char *raw, int edu, int quality) {
     job_t j;
     job_init(&j);
     cpy(j.url, sizeof j.url, base);
-    j.kind = K_MP4; j.quality = quality; j.edu = edu; j.cat = CAT_YOUTUBE; j.playlist = 1;
+    j.kind = K_MP4; j.quality = quality; j.cat = CAT_YOUTUBE; j.playlist = 1;
+    set_extras(&j, extras);
     j.follow = 1;
     cpy(j.since, sizeof j.since, out);                            /* newest video's date */
     const char *at = strstr(base, "/@");
@@ -1951,23 +2136,25 @@ static int follow_one(const char *raw, int edu, int quality) {
 }
 
 static int follow_cmd(int argc, char **argv) {
-    int edu = 1, quality = 0, bad = 0, any = 0, queued_before = 0;
+    int extras = X_EDU, quality = 0, bad = 0, any = 0, queued_before = 0;
     static char names[MAX_JOBS][NAME_MAX + 1];
     queued_before = list_jobs(0, names, MAX_JOBS);
     for (int i = 0; i < argc; i++) {
         const char *a = argv[i];
-        if (!strcmp(a, "-e") || !strcmp(a, "-f")) { edu = 1; continue; }
-        if (!strcmp(a, "-E")) { edu = 0; continue; }
+        if (!strcmp(a, "-e") || !strcmp(a, "-f")) { extras = X_EDU; continue; }
+        if (!strcmp(a, "-E")) { extras = X_ENT; continue; }
+        if (!strcmp(a, "-r")) { extras = 0; continue; }
+        if (!strcmp(a, "-x") && i + 1 < argc) { extras = extras_parse(argv[++i]); continue; }
         if (!strcmp(a, "-q") && i + 1 < argc) { quality = atoi(argv[++i]); continue; }
         any = 1;
-        if (looks_like_url(a)) { bad += follow_one(a, edu, quality); continue; }
+        if (looks_like_url(a)) { bad += follow_one(a, extras, quality); continue; }
         FILE *f = fopen(a, "r");
         if (!f) { warn("not a link or a readable file: %s", a); bad++; continue; }
         char line[4400];
-        while (fgets(line, sizeof line, f)) bad += follow_one(line, edu, quality);
+        while (fgets(line, sizeof line, f)) bad += follow_one(line, extras, quality);
         fclose(f);
     }
-    if (!any) die("usage: zd follow [-e|-E] [-q 1080|720|480] <channel link | file with links>...");
+    if (!any) die("usage: zd follow [-e|-E|-r|-x en,ar,thumb,nfo,desc,md] [-q 1080|720|480] <channel link | file with links>...");
     if (list_jobs(0, names, MAX_JOBS) > queued_before) {
         say("First run downloads only the newest video of each channel; later \"zd update\" gets only newer ones.");
         start_worker();
@@ -1993,13 +2180,11 @@ static void menu_add_channel(void) {
         n++;
     }
     if (!n) return;
-    const char *o[] = {"Educational:   video + thumbnail + .nfo + EN/AR subtitles + transcript .md",
-                       "Entertainment: video + thumbnail + .nfo + EN/AR subtitles (no .md)"};
-    int edu = ask("Are these channels educational or entertainment?", o, 2, 1) == 1;
+    int extras = ask_extras("Which files do you want with each video?", K_MP4, X_EDU);
     static char names[MAX_JOBS][NAME_MAX + 1];
     int before = list_jobs(0, names, MAX_JOBS), bad = 0;
     say("Reading the newest video of each channel...");
-    for (int i = 0; i < n; i++) bad += follow_one(links[i], edu, 0);
+    for (int i = 0; i < n; i++) bad += follow_one(links[i], extras, 0);
     if (list_jobs(0, names, MAX_JOBS) > before) {
         say("First run downloads only the newest video of each channel; later \"Update\" gets only newer ones.");
         start_worker();
@@ -2039,8 +2224,11 @@ static void usage(void) {
         "  zd list | config | init | selfupdate | md <folder> | worker\n\n"
         "  options: -v mp4  -a mp3  -t text   -q 1080|720|480\n"
         "           -e educational (+ .md)  -E entertainment (no .md)  -r raw (media only)\n"
+        "           -x en,ar,thumb,nfo,desc,md   choose the extra files (subtitles, thumbnail, .nfo,\n"
+        "                                        description, transcript)\n"
         "           -c movies|shows|youtube|tiktok|videos|music|text   -n \"name\"   -y no questions\n\n"
-        "  downloads run in the background (systemd user service %s)\n"
+        "  downloads run in the background (systemd user service %s), lightest job first,\n"
+        "  at the lowest CPU/disk priority so the server stays fast\n"
         "  media root: %s   (change in /etc/zd.conf, ~/.config/zd/zd.conf or $ZD_MEDIA_ROOT)\n\n"
         "  zd is a front-end for yt-dlp (https://github.com/yt-dlp/yt-dlp) and FFmpeg;\n"
         "  they do all the downloading. Use it only for content you are allowed to download.\n",
@@ -2201,9 +2389,10 @@ int main(int argc, char **argv) {
         if (!strcmp(o, "-v")) { j.kind = K_MP4; hk = 1; }
         else if (!strcmp(o, "-a")) { j.kind = K_MP3; hk = 1; }
         else if (!strcmp(o, "-t")) { j.kind = K_TEXT; hk = 1; }
-        else if (!strcmp(o, "-e") || !strcmp(o, "-f")) { j.raw = 0; j.edu = 1; hm = 1; }   /* -f: old name */
-        else if (!strcmp(o, "-E")) { j.raw = 0; j.edu = 0; hm = 1; }
-        else if (!strcmp(o, "-r")) { j.raw = 1; hm = 1; }
+        else if (!strcmp(o, "-e") || !strcmp(o, "-f")) { set_extras(&j, X_EDU); hm = 1; }   /* -f: old name */
+        else if (!strcmp(o, "-E")) { set_extras(&j, X_ENT); hm = 1; }
+        else if (!strcmp(o, "-r")) { set_extras(&j, 0); hm = 1; }
+        else if (!strcmp(o, "-x") && i + 1 < argc) { set_extras(&j, extras_parse(argv[++i])); hm = 1; }
         else if (!strcmp(o, "-y")) assume_yes = 1;
         else if (!strcmp(o, "-q") && i + 1 < argc) { j.quality = atoi(argv[++i]); hq = 1; }
         else if (!strcmp(o, "-n") && i + 1 < argc) { cpy(j.name, sizeof j.name, argv[++i]); hn = 1; }

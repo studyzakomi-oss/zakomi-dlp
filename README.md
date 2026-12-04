@@ -17,12 +17,14 @@ Runs on **Linux**, **Android** (Termux) and **Windows** (WSL).
 
 ## Features
 - **Interactive menu** — paste one or more links; "same settings for all links?" for whole batches.
-- **Educational / entertainment** — educational also writes a timestamped transcript `.md` from the subtitles.
+- **Choose the extra files** — educational / entertainment presets, or a Custom checklist: EN/AR subtitles,
+  thumbnail, `.nfo`, description, timestamped transcript `.md`. Saved per playlist/channel.
 - **Jellyfin layout** — Movies, Shows (`S01E001`), YouTube / TikTok / Videos, Music, custom paths;
   each playlist in its own folder, numbered in playlist order.
 - **Background queue** — downloads keep going after you close the terminal or SSH, resume partial
   files, survive reboots (with systemd). A failed job is retried later (3 tries) and the queue keeps going.
   There is **no** schedule: only what you queued is downloaded.
+- **Light on a small server** — lightest job first; lowest CPU and disk priority, so Jellyfin stays smooth.
 - **Saved playlists / channels** — `zd update` fetches only new videos (yt-dlp download archive).
 - **Follow a channel "from now on"** — only new uploads; stops at the first older video instead of
   scanning the whole channel.

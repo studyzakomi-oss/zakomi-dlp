@@ -55,6 +55,7 @@ In every question: **Enter** = the default shown, a **number** picks an option, 
 | `-e` | **educational**: video + thumbnail + `.nfo` + EN/AR subtitles + transcript `.md` (`-f` = same) |
 | `-E` | **entertainment**: like `-e` but no `.md` |
 | `-r` | raw: the media file only |
+| `-x en,ar,thumb,nfo,desc,md` | choose the extra files yourself: EN / AR subtitles, thumbnail (poster), `.nfo`, description file, transcript `.md` (the `.md` needs subtitles, so they are added) |
 | `-c <category>` | `movies`, `shows`, `youtube`, `tiktok`, `videos`, `music`, `text` |
 | `-n "name"` | folder / movie / series name |
 | `-y` | accept every default, no questions |
@@ -69,12 +70,13 @@ zd "https://youtu.be/VIDEO" -t                       # transcript only
 zd linux update                                      # new videos of the saved "Linux ..." playlist
 zd follow channels.txt                               # follow every channel in the file (newest video first)
 zd follow -E -q 720 https://youtube.com/@channel     # one channel, entertainment, 720p
+zd "https://youtu.be/VIDEO" -x en,thumb,desc          # only English subtitles + poster + description
 ```
 
 ## Questions you will see
 1. **What do you want?** video / audio / text
 2. **Quality** (video)
-3. **Educational or entertainment?** (the only difference is the transcript `.md`)
+3. **Which files do you want with it?** educational (suggested), entertainment (suggested), **Custom** (a checklist: type numbers to switch files on/off), or nothing. The choice is saved with a playlist/channel, so `zd update` uses it again.
 4. **Where to save it?** Movies, Shows, YouTube, TikTok, Videos, Music, or a custom path
 5. **Names** — movie name + year, series name + season (+ episode), or folder name
 6. Channel links: **whole channel, or only new videos from now on?** (+ Shorts? live streams?)
@@ -88,7 +90,7 @@ zd follow -E -q 720 https://youtube.com/@channel     # one channel, entertainmen
 | `~/.config/zd/cookies.txt` | optional browser cookies (Netscape format) for sign-in / "not a bot" checks — keep private (`chmod 600`) |
 | `MEDIA_ROOT/.zd/<name>.conf` | a saved playlist/channel (link + choices; `since=` for followed channels) |
 | `MEDIA_ROOT/.zd/<name>.archive` | what was already downloaded (so updates fetch only new videos) |
-| `MEDIA_ROOT/.zd/queue/*.job` | queued jobs, oldest first; `failed/` = failed 3 times |
+| `MEDIA_ROOT/.zd/queue/*.job` | queued jobs (`size=` = estimated bytes); `failed/` = failed 3 times |
 | `MEDIA_ROOT/.zd/queue/worker.log` | worker log when running without systemd (Android, WSL without systemd) |
 
 ## Environment variables
@@ -100,7 +102,13 @@ zd follow -E -q 720 https://youtube.com/@channel     # one channel, entertainmen
 | `NO_COLOR=1` | no colours |
 
 ## How the background worker behaves
-- One job at a time, oldest first; only one worker runs (lock file).
+- One job at a time; only one worker runs (lock file).
+- **Lightest job first**: the job downloading now, then the smallest estimated size first (text-only jobs
+  are tiny; the size is estimated from the duration, no extra request to YouTube). Playlists, channels and
+  updates (size unknown) come after them, oldest first; jobs waiting for a retry come last.
+- **Light on the server**: the worker, yt-dlp, deno and ffmpeg run at the lowest CPU priority (`nice 19`)
+  and the lowest disk priority, so Jellyfin and the rest always go first. MP4 files are no longer rewritten
+  a second time to embed the thumbnail (the `-poster.jpg` next to the video is what Jellyfin uses).
 - Waits for the network after boot; resumes partial downloads.
 - A failed job goes to the back of the queue and is retried later (3 tries), then to `failed/`.
 - After YouTube's "confirm you're not a bot" check it pauses 30 minutes, then continues.
